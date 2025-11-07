@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# dre — Domain Registry Expiry (Zoho site24Action) client
+# Usage:
+#   dre example.com 
+#   dre example.com --json
+
+import sys, json, ssl, urllib.request, urllib.parse, urllib.error, os, argparse, datetime
+
+BASE_URL = "https://zohomail.tools/cpanel/restapi/integPlatform/site24Action.do"
+DEFAULT_LOCATION_ID = "1"
+
+def build_url(domain: str, location_id: str) -> str:
+    payload_obj = {"host_name": domain, "location_id": location_id}
+    payload = urllib.parse.quote(json.dumps(payload_obj, separators=(",", ":")))
+    qs = urllib.parse.urlencode({"action": "DOMAIN_EXPIRY"}) + f"&payload={payload}"
+    return f"{BASE_URL}?{qs}"
+
+def http_get(url: str,timeout: int = 20):
+    hdrs = {
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": "dre/1.0 (+https://github.com/)"
+    }
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+        ctype = resp.headers.get("Content-Type", "")
+        raw = resp.read()
+        text = raw.decode("utf-8", errors="replace")
+        data = None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Non-JSON response (content-type: {ctype})")
+        return data
+
+def ms_to_iso(ms):
+    if ms is None or ms < 0: return None
+    try:
+        return datetime.datetime.utcfromtimestamp(ms / 1000).replace(microsecond=0).isoformat() + "Z"
+    except Exception:
+        return None
+
+def safe_get(dc: dict, key: str, default=None):
+    v = dc.get(key, default)
+    if isinstance(v, str) and v.startswith("[") and v.endswith("]"):
+        # Some fields are stringified arrays (e.g., domainStatus: "[\"clientTransferProhibited\"]")
+        try:
+            vjson = json.loads(v)
+            return vjson
+        except Exception:
+            return v
+    return v
+
+def render(dc: dict):
+    registrar = safe_get(dc, "registrarInfo", "")
+    status = safe_get(dc, "domainStatus", [])
+    if isinstance(status, list):
+        status_str = ", ".join(status)
+    else:
+        status_str = str(status) if status is not None else ""
+
+    created_iso = ms_to_iso(dc.get("creationDate"))
+    expiry_iso = ms_to_iso(dc.get("expiryDate"))
+    modified_iso = ms_to_iso(dc.get("modifiedDate"))
+    registrar_exp_iso = ms_to_iso(dc.get("registrarExpirationDate"))
+    days_left = dc.get("expiryDaysLeft")
+
+    fDnsSvr = dc.get("fDnsSvr")
+    availability = dc.get("availability")  # 1 = registered, 0 = available (based on observed payloads)
+
+    print("Domain Registry Details (Zoho)")
+    print("--------------------------------")
+    print(f"Registrar            : {registrar}")
+    print(f"Status               : {status_str}")
+    print(f"Availability         : {availability}")
+    print()
+    print("Dates (UTC)")
+    print(f"  Created            : {created_iso}")
+    print(f"  Expires            : {expiry_iso}")
+    print(f"  Registrar Expires  : {registrar_exp_iso}")
+    print(f"  Last Modified      : {modified_iso}")
+    print(f"  Days Until Expiry  : {days_left}")
+    print()
+    print("DNS Snapshot")
+    print(f"  First DNS Server   : {fDnsSvr}")
+    mo = safe_get(dc, "UPDATE-MO-CONFIG", {})
+    if isinstance(mo, dict):
+        parent = mo.get("PARENT-MO", {})
+        print(f"  PARENT FQDN        : {parent.get('FQDN')}")
+        print(f"  PARENT IPv4        : {parent.get('IPv4_ADDRESS')}")
+        print(f"  PARENT IPv6        : {parent.get('IPv6_ADDRESS')}")
+    print()
+
+def extract_dc(payload):
+    """
+    Response shape:
+      [ 1, { "data": { "DC": { ...fields... } } } ]
+    """
+    if not isinstance(payload, list) or len(payload) < 2:
+        raise RuntimeError("Unexpected response structure (not a list with 2 elements).")
+    code, body = payload[0], payload[1]
+    if code != 1:
+        raise RuntimeError(f"API returned status code {code}.")
+    if not isinstance(body, dict) or "data" not in body:
+        raise RuntimeError("Missing 'data' in response body.")
+    data = body["data"]
+    dc = data.get("DC")
+    if not isinstance(dc, dict):
+        raise RuntimeError("Missing 'DC' section in response data.")
+    if dc.get("error_code", 0) != 0:
+        raise RuntimeError(f"error_code={dc.get('error_code')}")
+    return dc
+
+def main():
+    ap = argparse.ArgumentParser(description="Domain Registry Expiry (Zoho) — prints registrar & expiry details.")
+    ap.add_argument("domain", help="Domain name (example.com)")
+    ap.add_argument("--location-id", default=DEFAULT_LOCATION_ID, help="Zoho location_id (default: 1)")
+    ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--json", action="store_true", help="Pretty-print full JSON response")
+    ap.add_argument("--raw", action="store_true", help="Raw JSON (no pretty print)")
+    args = ap.parse_args()
+
+
+    domain = args.domain.strip().lower()
+    url = build_url(domain, args.location_id)
+
+    try:
+        payload = http_get(url, timeout=args.timeout)
+    except urllib.error.HTTPError as e:
+        sys.stderr.write(f"HTTP error {e.code}\n"); sys.exit(1)
+    except Exception as e:
+        sys.stderr.write(f"{e}\n"); sys.exit(1)
+
+    if args.raw:
+        print(json.dumps(payload, ensure_ascii=False)); return
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2)); return
+
+    try:
+        dc = extract_dc(payload)
+    except Exception as e:
+        sys.stderr.write(f"Parse error: {e}\n"); sys.exit(1)
+
+    render(dc)
+
+if __name__ == "__main__":
+    main()
